@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>児童入退室クラウド管理</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- QRious (QRコード生成) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
+    <!-- jsQR (QRコードスキャン) -->
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, query, updateDoc, deleteDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase設定
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'entry-exit-system';
+
+        // 状態管理用変数
+        let currentUser = null;
+        let students = [];
+        let schools = [];
+        let currentStatus = {};
+        let dailySchedules = {};
+        let historyLogs = [];
+
+        // 共通パスの定義 (RULE 1遵守)
+        const getPublicRef = (name) => doc(db, 'artifacts', appId, 'public', 'data', name);
+        const getCollectionRef = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
+
+        // --- 初期化と認証 (RULE 3遵守) ---
+        async function initApp() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Auth error:", error);
+            }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                startDataListeners();
+            }
+        });
+
+        // --- データリスナー (リアルタイム同期) ---
+        function startDataListeners() {
+            // 学校リストの取得
+            onSnapshot(getPublicRef('settings'), (doc) => {
+                if (doc.exists()) {
+                    schools = doc.data().schools || ["さくら小学校", "みどり小学校"];
+                } else {
+                    schools = ["さくら小学校", "みどり小学校"];
+                    setDoc(getPublicRef('settings'), { schools });
+                }
+                renderSchoolList();
+                renderAdminSchoolFilter();
+            }, (err) => console.error("Settings listener error:", err));
+
+            // 児童データの取得
+            onSnapshot(getCollectionRef('students'), (snapshot) => {
+                students = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderAdminStudentList();
+                updateManualList();
+            }, (err) => console.error("Students listener error:", err));
+
+            // 現在のステータス
+            onSnapshot(getPublicRef('status'), (doc) => {
+                if (doc.exists()) currentStatus = doc.data();
+                renderAdminStudentList();
+            });
+
+            // 本日の予定
+            const todayKey = new Date().toLocaleDateString('ja-JP').replace(/\//g, '-');
+            onSnapshot(getPublicRef(`schedules_${todayKey}`), (doc) => {
+                if (doc.exists()) dailySchedules = doc.data();
+                renderAdminStudentList();
+                if (currentUser) showHistory();
+            });
+
+            // 履歴（最新50件程度を簡易取得）
+            onSnapshot(getCollectionRef('logs'), (snapshot) => {
+                historyLogs = snapshot.docs.map(doc => doc.data()).sort((a,b) => b.timestamp - a.timestamp);
+                if (currentUser) renderPersonalLogs();
+                renderAdminLogs();
+            });
+        }
+
+        // --- 公開関数をwindowに紐付け ---
+        window.navigate = (screenId) => {
+            document.querySelectorAll('.screen').forEach(el => el.classList.remove('active'));
+            document.getElementById(screenId).classList.add('active');
+            if (screenId === 'manageScreen') startCamera(); else stopCamera();
+            if (screenId === 'registerScreen') renderSchoolSelect('regSchool');
+        };
+
+        window.addSchool = async () => {
+            const val = document.getElementById('schoolInput').value.trim();
+            if (val) {
+                schools.push(val);
+                await updateDoc(getPublicRef('settings'), { schools });
+                document.getElementById('schoolInput').value = '';
+            }
+        };
+
+        window.processRegister = async (e) => {
+            e.preventDefault();
+            const studentId = 'ID-' + Math.random().toString(36).substr(2, 6).toUpperCase();
+            const studentData = {
+                id: studentId,
+                email: document.getElementById('regEmail').value,
+                name: document.getElementById('regName').value,
+                school: document.getElementById('regSchool').value,
+                club: document.getElementById('regClubStatus').value,
+                grade: document.getElementById('regGrade').value,
+                class: document.getElementById('regClass').value
+            };
+            await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', studentId), studentData);
+            currentUser = studentData;
+            showAlert('登録完了', '予定入力へ進みます。');
+            setTimeout(() => { closeAlert(); showScheduleForm(); }, 1000);
+        };
+
+        window.processLogin = () => {
+            const email = document.getElementById('loginEmail').value.trim();
+            const name = document.getElementById('loginName').value.trim();
+            const student = students.find(s => s.email === email && s.name === name);
+            if (student) {
+                currentUser = student;
+                showHistory();
+            } else {
+                showAlert('失敗', '一致する児童が見つかりません。');
+            }
+        };
+
+        window.autoSaveSchedule = async () => {
+            const firstLoc = document.getElementById('schFirstLoc').value;
+            const returnTime = document.getElementById('schReturnTime').value;
+            const cancelRadio = document.querySelector('input[name="schCancelAction"]:checked');
+            const cancelAction = cancelRadio ? cancelRadio.value : null;
+
+            let isComplete = (currentUser.club === '所属している') ? (firstLoc && returnTime && cancelAction) : (firstLoc && returnTime);
+
+            if (isComplete) {
+                document.getElementById('savingOverlay').classList.replace('hidden', 'flex');
+                const todayKey = new Date().toLocaleDateString('ja-JP').replace(/\//g, '-');
+                await setDoc(getPublicRef(`schedules_${todayKey}`), {
+                    [currentUser.id]: { firstLoc, returnTime, cancelAction }
+                }, { merge: true });
+                
+                setTimeout(() => {
+                    document.getElementById('savingOverlay').classList.replace('flex', 'hidden');
+                    document.getElementById('scheduleModal').classList.replace('flex', 'hidden');
+                    showHistory();
+                }, 800);
+            }
+        };
+
+        window.processAction = async (id) => {
+            const student = students.find(s => s.id === id);
+            if (!student) return;
+            const targetLoc = document.getElementById('currentLoc').value;
+            const lastLoc = currentStatus[id];
+            
+            if (lastLoc && lastLoc !== targetLoc) {
+                showAlert('エラー', `${student.name}さんは現在${lastLoc}にいます。`);
+                return;
+            }
+
+            let action = (lastLoc === targetLoc) ? '退室' : '入室';
+            const newStatus = {...currentStatus};
+            if (action === '退室') delete newStatus[id]; else newStatus[id] = targetLoc;
+            
+            await setDoc(getPublicRef('status'), newStatus);
+            
+            const now = new Date();
+            const logEntry = {
+                studentId: id,
+                name: student.name,
+                action,
+                location: targetLoc,
+                time: now.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }),
+                date: now.toLocaleDateString('ja-JP'),
+                timestamp: Date.now()
+            };
+            
+            await setDoc(doc(getCollectionRef('logs'), `${Date.now()}`), logEntry);
+            showAlert(`${action}完了`, `${student.name} さん ${action}しました。`);
+        };
+
+        window.downloadCSV = () => {
+            const targetSchool = document.getElementById('adminSchoolFilter').value;
+            const filtered = students.filter(s => s.school === targetSchool);
+            const today = new Date().toLocaleDateString('ja-JP');
+
+            let csv = "児童名,学年,クラス,予定場所,帰宅予定,現在の場所\n";
+            filtered.forEach(s => {
+                const sched = dailySchedules[s.id] || {};
+                csv += `${s.name},${s.grade},${s.class || ""},${sched.firstLoc || "未"},${sched.returnTime || "未"},${currentStatus[s.id] || "外"}\n`;
+            });
+
+            const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csv], { type: 'text/csv' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `${today}_${targetSchool}.csv`;
+            a.click();
+        };
+
+        // --- ヘルパー ---
+        function renderSchoolList() {
+            const list = document.getElementById('schoolList');
+            if(!list) return;
+            list.innerHTML = schools.map((s, i) => `<li class="flex justify-between py-2 border-b"><span>${s}</span></li>`).join('');
+        }
+
+        function renderAdminSchoolFilter() {
+            const select = document.getElementById('adminSchoolFilter');
+            if(!select) return;
+            select.innerHTML = schools.map(s => `<option value="${s}">${s}</option>`).join('');
+        }
+
+        function renderAdminStudentList() {
+            const target = document.getElementById('adminSchoolFilter')?.value;
+            const listEl = document.getElementById('adminStudentList');
+            if (!listEl) return;
+            const filtered = students.filter(s => s.school === target);
+            listEl.innerHTML = filtered.map(s => {
+                const sched = dailySchedules[s.id];
+                const loc = currentStatus[s.id];
+                return `<tr>
+                    <td class="p-2 border-b"><b>${s.name}</b><br><small>${s.grade}</small></td>
+                    <td class="p-2 border-b text-xs">${sched ? sched.firstLoc + '<br>' + sched.returnTime : '未入力'}</td>
+                    <td class="p-2 border-b"><span class="px-2 py-1 rounded text-xs ${loc ? 'bg-green-100 text-green-700 font-bold' : 'text-slate-300'}">${loc || '校外'}</span></td>
+                </tr>`;
+            }).join('');
+        }
+
+        function showHistory() {
+            if (!currentUser) return;
+            navigate('historyScreen');
+            document.getElementById('studentDetail').innerHTML = `<p class="font-bold">${currentUser.name} さん</p><p class="text-xs">${currentUser.school} / ${currentUser.grade}</p>`;
+            const sched = dailySchedules[currentUser.id];
+            const schedBox = document.getElementById('todayScheduleDisplay');
+            if (sched) {
+                document.getElementById('scheduleText').innerHTML = `予定: ${sched.firstLoc} / ${sched.returnTime}`;
+                schedBox.classList.remove('hidden');
+            } else {
+                schedBox.classList.add('hidden');
+            }
+            renderPersonalLogs();
+        }
+
+        function renderPersonalLogs() {
+            const list = document.getElementById('personalLogList');
+            const filtered = historyLogs.filter(l => l.studentId === currentUser.id).slice(0, 10);
+            list.innerHTML = filtered.map(l => `<li class="p-2 border-b text-sm flex justify-between"><span>${l.location} (${l.action})</span><span class="text-slate-400 text-xs">${l.time}</span></li>`).join('');
+        }
+
+        function renderAdminLogs() {
+            const list = document.getElementById('logList');
+            if(!list) return;
+            list.innerHTML = historyLogs.slice(0, 20).map(l => `<li class="text-[10px] p-1 border-b"><b>${l.name}</b> ${l.location}${l.action} (${l.time})</li>`).join('');
+        }
+
+        initApp();
+
+    </script>
+    <style>
+        .screen { display: none; }
+        .screen.active { display: block; }
+        #canvas { width: 100%; border-radius: 0.5rem; }
+        .saving-overlay { display: none; position: absolute; inset: 0; background: rgba(255, 255, 255, 0.9); z-index: 20; align-items: center; justify-content: center; }
+    </style>
+</head>
+<body class="bg-slate-50 font-sans text-slate-800">
+
+    <header class="bg-indigo-600 text-white p-4 shadow-md sticky top-0 z-10">
+        <div class="container mx-auto max-w-xl text-center">
+            <h1 class="text-xl font-bold tracking-wider">児童入退室管理 (Cloud)</h1>
+        </div>
+    </header>
+
+    <main class="container mx-auto p-4 max-w-xl">
+
+        <!-- ホーム -->
+        <div id="homeScreen" class="screen active space-y-4">
+            <div class="bg-white p-6 rounded-xl shadow-sm border border-slate-100 text-center space-y-3">
+                <button onclick="navigate('registerScreen')" class="w-full bg-indigo-500 text-white font-bold py-4 rounded-lg shadow">新規登録・QR発行</button>
+                <button onclick="navigate('loginScreen')" class="w-full bg-white border-2 border-indigo-500 text-indigo-600 font-bold py-4 rounded-lg">ログイン</button>
+                <button onclick="navigate('manageScreen')" class="w-full bg-emerald-500 text-white font-bold py-4 rounded-lg">入退室スキャン</button>
+                <button onclick="navigate('adminScreen')" class="w-full bg-slate-700 text-white font-bold py-4 rounded-lg">管理者画面</button>
+            </div>
+        </div>
+
+        <!-- ログイン -->
+        <div id="loginScreen" class="screen space-y-4">
+            <button onclick="navigate('homeScreen')" class="text-indigo-600 font-bold">← 戻る</button>
+            <div class="bg-white p-5 rounded-xl shadow border space-y-4">
+                <h2 class="font-bold">ログイン</h2>
+                <input type="email" id="loginEmail" class="w-full border p-2 rounded" placeholder="メールアドレス">
+                <input type="text" id="loginName" class="w-full border p-2 rounded" placeholder="児童名">
+                <button onclick="processLogin()" class="w-full bg-indigo-600 text-white py-3 rounded font-bold">ログイン</button>
+            </div>
+        </div>
+
+        <!-- マイページ -->
+        <div id="historyScreen" class="screen space-y-4">
+            <div class="flex justify-between items-center">
+                <h2 class="font-bold">マイページ</h2>
+                <button onclick="navigate('homeScreen')" class="text-xs bg-slate-200 px-3 py-1 rounded">ログアウト</button>
+            </div>
+            <div class="bg-white p-5 rounded-xl shadow border space-y-4">
+                <div id="studentDetail" class="bg-indigo-50 p-3 rounded"></div>
+                <div id="todayScheduleDisplay" class="bg-amber-50 p-3 rounded hidden">
+                    <p id="scheduleText" class="text-sm font-bold text-amber-800"></p>
+                </div>
+                <button onclick="showQRModal()" class="w-full border border-indigo-200 py-2 rounded text-indigo-600 text-sm font-bold">QRコード表示</button>
+                <h3 class="font-bold text-sm border-b pb-1">最近の履歴</h3>
+                <ul id="personalLogList" class="space-y-1"></ul>
+            </div>
+        </div>
+
+        <!-- 管理者画面 -->
+        <div id="adminScreen" class="screen space-y-4">
+            <button onclick="navigate('homeScreen')" class="text-indigo-600 font-bold">← 戻る</button>
+            <div class="flex justify-between gap-2">
+                <h2 class="font-bold">管理者画面</h2>
+                <button onclick="downloadCSV()" class="bg-emerald-600 text-white px-3 py-1 rounded text-xs">CSV出力</button>
+            </div>
+            
+            <div class="bg-white p-4 rounded-xl shadow border space-y-3">
+                <select id="adminSchoolFilter" onchange="renderAdminStudentList()" class="w-full border p-2 rounded font-bold"></select>
+                <table class="w-full text-left">
+                    <thead><tr class="text-xs text-slate-400"><th>児童</th><th>予定</th><th>状況</th></tr></thead>
+                    <tbody id="adminStudentList"></tbody>
+                </table>
+            </div>
+
+            <div class="bg-white p-4 rounded-xl shadow border space-y-2">
+                <h3 class="font-bold text-sm">学校設定</h3>
+                <div class="flex gap-2"><input id="schoolInput" class="flex-1 border p-1 rounded text-sm"><button onclick="addSchool()" class="bg-slate-700 text-white px-3 py-1 rounded text-xs">追加</button></div>
+                <ul id="schoolList" class="text-xs"></ul>
+            </div>
+        </div>
+
+        <!-- 登録画面 -->
+        <div id="registerScreen" class="screen space-y-4">
+            <button onclick="navigate('homeScreen')" class="text-indigo-600 font-bold">← 戻る</button>
+            <form id="registerForm" onsubmit="processRegister(event)" class="bg-white p-5 rounded-xl shadow border space-y-3">
+                <input type="email" id="regEmail" required placeholder="メール" class="w-full border p-2 rounded">
+                <input type="text" id="regName" required placeholder="児童名" class="w-full border p-2 rounded">
+                <select id="regSchool" class="w-full border p-2 rounded"></select>
+                <select id="regClubStatus" class="w-full border p-2 rounded">
+                    <option value="所属している">所属している</option>
+                    <option value="所属していない">所属していない</option>
+                    <option value="延長に所属している">延長に所属している</option>
+                </select>
+                <div class="flex gap-2">
+                    <select id="regGrade" class="flex-1 border p-2 rounded"><option>1年</option><option>2年</option><option>3年</option><option>4年</option><option>5年</option><option>6年</option></select>
+                    <input type="text" id="regClass" placeholder="クラス" class="flex-1 border p-2 rounded">
+                </div>
+                <button type="submit" class="w-full bg-indigo-600 text-white py-3 rounded font-bold">登録する</button>
+            </form>
+        </div>
+
+        <!-- スキャン画面 -->
+        <div id="manageScreen" class="screen space-y-4">
+            <button onclick="navigate('homeScreen')" class="text-indigo-600 font-bold">← 戻る</button>
+            <div class="bg-white p-5 rounded-xl shadow border space-y-4">
+                <div class="grid grid-cols-2 gap-2">
+                    <select id="filterSchool" onchange="updateManualList()" class="border p-2 rounded text-xs bg-slate-50"></select>
+                    <select id="currentLoc" class="border p-2 rounded text-xs bg-indigo-50 font-bold"><option>わいわい広場</option><option>放課後ベース</option><option>習い事</option></select>
+                </div>
+                <div class="relative bg-black rounded aspect-video overflow-hidden">
+                    <video id="video" hidden></video>
+                    <canvas id="canvas"></canvas>
+                    <div id="loadingMessage" class="absolute inset-0 flex items-center justify-center text-white text-xs">カメラ起動中...</div>
+                </div>
+                <div class="pt-2 border-t flex gap-2">
+                    <select id="manualSelect" class="flex-1 border p-2 rounded text-sm"></select>
+                    <button onclick="processManual()" class="bg-emerald-600 text-white px-4 py-2 rounded font-bold text-xs">送信</button>
+                </div>
+            </div>
+            <div class="bg-white p-3 rounded shadow border"><h3 class="text-xs font-bold mb-2">履歴</h3><ul id="logList" class="space-y-1"></ul></div>
+        </div>
+
+    </main>
+
+    <!-- モーダル類 -->
+    <div id="scheduleModal" class="fixed inset-0 bg-black/60 hidden items-center justify-center z-50 p-4">
+        <div class="bg-white rounded-xl p-6 w-full max-w-sm space-y-4 relative">
+            <div id="savingOverlay" class="saving-overlay flex-col gap-2 hidden">
+                <div class="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+                <span class="text-sm font-bold text-indigo-600">保存中...</span>
+            </div>
+            <h3 class="font-bold border-b pb-2">本日の予定入力 (<span id="targetDateDisplay"></span>)</h3>
+            <select id="schFirstLoc" onchange="autoSaveSchedule()" class="w-full border p-2 rounded">
+                <option value="">最初に行く場所</option>
+                <option value="わいわい広場">わいわい広場</option><option value="放課後ベース">放課後ベース</option><option value="習い事">習い事</option>
+            </select>
+            <select id="schReturnTime" onchange="autoSaveSchedule()" class="w-full border p-2 rounded">
+                <option value="">帰宅時間</option>
+                <option value="早帰り">早帰り</option><option value="定時">定時</option><option id="extOption" value="延長利用">延長利用</option>
+            </select>
+            <div id="cancelActionArea" class="hidden space-y-2">
+                <p class="text-xs font-bold text-indigo-600">途中中止の場合</p>
+                <label class="block text-sm border p-2 rounded"><input type="radio" name="schCancelAction" value="放課後児童クラブにもどる" onchange="autoSaveSchedule()"> クラブにもどる</label>
+                <label class="block text-sm border p-2 rounded"><input type="radio" name="schCancelAction" value="家に帰る" onchange="autoSaveSchedule()"> 家に帰る</label>
+            </div>
+        </div>
+    </div>
+
+    <div id="qrModal" class="fixed inset-0 bg-black/60 hidden items-center justify-center z-50 p-4">
+        <div class="bg-white rounded-xl p-6 w-full max-w-sm text-center space-y-4">
+            <canvas id="qrcode" class="mx-auto border-4 p-2 rounded"></canvas>
+            <div id="qrInfoName" class="font-bold"></div>
+            <button onclick="document.getElementById('qrModal').classList.replace('flex', 'hidden')" class="w-full bg-slate-200 py-2 rounded">閉じる</button>
+        </div>
+    </div>
+
+    <div id="alertModal" class="fixed inset-0 bg-black/60 hidden items-center justify-center z-50 p-4">
+        <div class="bg-white rounded-xl p-6 w-full max-w-sm shadow-2xl">
+            <h3 id="alertTitle" class="font-bold border-b pb-2 mb-2">通知</h3>
+            <div id="alertMessage" class="text-sm mb-6"></div>
+            <button onclick="closeAlert()" class="w-full bg-indigo-600 text-white py-3 rounded font-bold">OK</button>
+        </div>
+    </div>
+
+    <script>
+        // カメラ処理などの補助スクリプト (module外で必要)
+        function renderSchoolSelect(id, all = false) {
+            const el = document.getElementById(id); if(!el) return;
+            el.innerHTML = (all ? '<option value="">全校</option>' : '') + schools.map(s => `<option value="${s}">${s}</option>`).join('');
+        }
+        function updateManualList() {
+            const s = document.getElementById('manualSelect'); if(!s) return;
+            const filter = document.getElementById('filterSchool')?.value;
+            const filtered = filter ? students.filter(x => x.school === filter) : students;
+            s.innerHTML = filtered.map(x => `<option value="${x.id}">${x.name}</option>`).join('');
+        }
+        function showScheduleForm() {
+            document.getElementById('targetDateDisplay').innerText = new Date().toLocaleDateString();
+            document.getElementById('scheduleModal').classList.replace('hidden', 'flex');
+        }
+        function showAlert(t, m) { document.getElementById('alertTitle').innerText = t; document.getElementById('alertMessage').innerHTML = m; document.getElementById('alertModal').classList.replace('hidden', 'flex'); }
+        function closeAlert() { document.getElementById('alertModal').classList.replace('flex', 'hidden'); }
+        function showQRModal() { document.getElementById('qrModal').classList.replace('hidden', 'flex'); window.showQRModalActual(); }
+        window.showQRModalActual = () => { new QRious({ element: document.getElementById('qrcode'), value: currentUser.id, size: 200 }); document.getElementById('qrInfoName').innerText = currentUser.name; };
+        function processManual() { window.processAction(document.getElementById('manualSelect').value); }
+
+        const video = document.getElementById("video");
+        const canvasElement = document.getElementById("canvas");
+        const canvas = canvasElement.getContext("2d");
+        let videoStream = null;
+        let scanning = false;
+        async function startCamera() {
+            try { videoStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); video.srcObject = videoStream; video.setAttribute("playsinline", true); video.play(); scanning = true; requestAnimationFrame(tick); } catch (e) { document.getElementById('loadingMessage').innerText = "起動失敗"; }
+        }
+        function stopCamera() { scanning = false; if (videoStream) videoStream.getTracks().forEach(t => t.stop()); }
+        function tick() {
+            if (!scanning) return;
+            if (video.readyState === video.HAVE_ENOUGH_DATA) {
+                canvasElement.hidden = false; canvasElement.height = video.videoHeight; canvasElement.width = video.videoWidth;
+                canvas.drawImage(video, 0, 0, canvasElement.width, canvasElement.height);
+                const code = jsQR(canvas.getImageData(0,0,canvasElement.width,canvasElement.height).data, canvasElement.width, canvasElement.height);
+                if (code) { window.processAction(code.data); scanning = false; setTimeout(() => { if(scanning === false) { scanning = true; requestAnimationFrame(tick); } }, 3000); }
+            }
+            requestAnimationFrame(tick);
+        }
+    </script>
+</body>
+</html>
